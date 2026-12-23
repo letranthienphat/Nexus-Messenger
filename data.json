@@ -25,5 +25,18 @@
     "time": "15:32 23/12/2026",
     "text": "(đang test phần mèm)",
     "room": "community"
+  },
+  {
+    "id": "01808873045c",
+    "user": "guest_Phát_14786",
+    "display_name": "Phát",
+    "role": "user",
+    "time": "15:33 23/12/2026",
+    "text": "yo",
+    "room": "community",
+    "reply_to": {
+      "user": "Phat",
+      "text": "có ai ở đây không???"
+    }
   }
 ]
