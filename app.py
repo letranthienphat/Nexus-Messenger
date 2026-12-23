@@ -1,9 +1,11 @@
 """
-LTTP Messenger v3.3 - Community Room + Remember Me
-===================================================
+Zenybyte Messenger v3.4 - Community Room + Remember Me
+======================================================
+Zenybyte - Connect with others and AI easier
 • Unified "Chat với cộng đồng" (user + guest chung 1 phòng)
 • Remember Me dùng HMAC-signed token qua query params (30 ngày)
-• Smart polling với throttled fragment (fix v3.2.1)
+• Smart polling với throttled fragment & SHA/ETag sync chuẩn
+• Fixed: Reply widget key, Clear community preserving private chats, CSS bubbles
 """
 
 import streamlit as st
@@ -13,7 +15,8 @@ import hmac
 import time
 import re
 import base64
-import secrets
+import uuid
+import requests
 from github import Github, GithubException
 from datetime import datetime
 import zoneinfo
@@ -21,8 +24,9 @@ import zoneinfo
 # ═══════════════════════════════════════════════════════════════
 #  CONFIG
 # ═══════════════════════════════════════════════════════════════
-APP_NAME = "LTTP Messenger"
-APP_VERSION = "3.3.0 (Community + Remember)"
+APP_NAME = "Zenybyte Messenger"
+APP_TAGLINE = "Zenybyte - Connect with others and AI easier"
+APP_VERSION = "3.4.0 (Community + Remember)"
 MAX_FILE_MB = 25
 MAX_CHAT_ENTRIES = 800
 SESSION_TIMEOUT_MIN = 60
@@ -31,7 +35,7 @@ COMMUNITY_ROOM = "__community__"      # gộp public + guest
 ONLINE_WINDOW_SEC = 300
 LAST_SEEN_SAVE_INTERVAL = 120
 REMEMBER_DAYS = 30
-REMEMBER_COOKIE_KEY = "_lttp_rmb"
+REMEMBER_COOKIE_KEY = "_zenybyte_rmb"
 
 POLL_FAST = 1
 POLL_MED = 3
@@ -58,7 +62,7 @@ def init_state():
         "prev_room": None,
         "chat_sha_cache": {},
         "chat_data_cache": {},
-        "last_msg_ts": 0.0,
+        "last_msg_ts": time.time(),
         "poll_interval": POLL_FAST,
         "last_poll_ts": 0.0,
         "force_refresh": True,
@@ -74,7 +78,7 @@ init_state()
 # ═══════════════════════════════════════════════════════════════
 LANGUAGES = {
     "Tiếng Việt": {
-        "app_tagline": "Trò chuyện nhanh, bảo mật, không giới hạn.",
+        "app_tagline": APP_TAGLINE,
         "login": "Đăng nhập", "register": "Đăng ký", "guest": "Khách",
         "logout": "Đăng xuất",
         "username": "Tên đăng nhập", "password": "Mật khẩu",
@@ -112,7 +116,7 @@ LANGUAGES = {
         "err_file_size": f"Tệp vượt quá {MAX_FILE_MB}MB.",
         "uploading": "Đang tải lên...",
         "clear_chat": "Xóa lịch sử cộng đồng",
-        "success_clear": "Đã xóa lịch sử.",
+        "success_clear": "Đã xóa lịch sử phòng cộng đồng (tin nhắn riêng vẫn được giữ nguyên).",
         "no_messages": "Chưa có tin nhắn nào. Hãy bắt đầu cuộc trò chuyện!",
         "online": "Đang hoạt động",
         "search": "Tìm kiếm tin nhắn...",
@@ -130,7 +134,7 @@ LANGUAGES = {
         "auto_login": "🔄 Đang tự động đăng nhập...",
     },
     "English": {
-        "app_tagline": "Fast, secure, unlimited chat.",
+        "app_tagline": APP_TAGLINE,
         "login": "Login", "register": "Register", "guest": "Guest",
         "logout": "Logout",
         "username": "Username", "password": "Password",
@@ -168,7 +172,7 @@ LANGUAGES = {
         "err_file_size": f"File exceeds {MAX_FILE_MB}MB.",
         "uploading": "Uploading...",
         "clear_chat": "Clear community history",
-        "success_clear": "History cleared.",
+        "success_clear": "Community history cleared (private messages preserved).",
         "no_messages": "No messages yet. Start the conversation!",
         "online": "Online",
         "search": "Search messages...",
@@ -251,7 +255,7 @@ FAST_UI_CSS = """
   -webkit-background-clip:text;background-clip:text;color:transparent;
   margin-bottom:6px;
 }
-.hero p{color:var(--muted);font-size:1rem}
+.hero p{color:var(--muted);font-size:1rem;font-weight:500;}
 .avatar{
   width:38px;height:38px;border-radius:50%;display:inline-flex;
   align-items:center;justify-content:center;font-weight:700;color:#fff;
@@ -338,7 +342,7 @@ try:
     GITHUB_TOKEN = st.secrets["DB_GITHUB_TOKEN"]
     REPO_NAME = st.secrets["DB_REPO_NAME"]
     BRANCH = st.secrets.get("DB_BRANCH", "main")
-    SECRET_KEY = st.secrets.get("DB_SECRET_KEY", "lttp-default-secret-change-me")
+    SECRET_KEY = st.secrets.get("DB_SECRET_KEY", "zenybyte-default-secret-change-me")
 except Exception:
     st.error(L["missing_secrets"])
     st.stop()
@@ -353,7 +357,7 @@ def get_repo():
 repo = get_repo()
 
 def get_sha_via_api(path):
-    import requests
+    """Lấy SHA chuẩn của file từ GitHub API (đã chuẩn hóa ETag để khớp với PyGithub fc.sha)."""
     url = f"https://api.github.com/repos/{REPO_NAME}/contents/{path}"
     headers = {
         "Authorization": f"token {GITHUB_TOKEN}",
@@ -363,9 +367,10 @@ def get_sha_via_api(path):
         r = requests.head(url, headers=headers, params={"ref": BRANCH}, timeout=5)
         if r.status_code == 404:
             return None
-        etag = r.headers.get("ETag", "")
+        etag = r.headers.get("ETag", "").strip()
         if etag:
-            return etag
+            # Loại bỏ W/ và dấu ngoặc kép để khớp với SHA thuần
+            return etag.replace("W/", "").strip('"')
         r2 = requests.get(url, headers=headers, params={"ref": BRANCH}, timeout=5)
         if r2.status_code == 200:
             return r2.json().get("sha")
@@ -471,13 +476,11 @@ def try_auto_login():
     if not username:
         clear_remember_cookie()
         return False
-    # Load accounts, verify user tồn tại
     accounts, _ = load_content(USER_FILE)
     user = next((x for x in accounts if x["username"] == username), None)
     if not user:
         clear_remember_cookie()
         return False
-    # Đăng nhập
     st.session_state.logged_in = True
     st.session_state.is_guest = False
     st.session_state.username = username
@@ -506,7 +509,7 @@ def smart_check_new_messages(room_key, force=False):
 
     if not force and not st.session_state.force_refresh:
         new_sha = get_sha_via_api(CHAT_FILE)
-        if new_sha and new_sha == cache_sha:
+        if new_sha and cache_sha and new_sha == cache_sha:
             return False, cache_data
 
     data, real_sha = load_content(CHAT_FILE)
@@ -514,14 +517,14 @@ def smart_check_new_messages(room_key, force=False):
     st.session_state.chat_data_cache[room_key] = data
     st.session_state.force_refresh = False
 
-    if data and (not cache_data or len(data) > len(cache_data)):
+    if data and (not cache_data or len(data) != len(cache_data)):
         st.session_state.last_msg_ts = time.time()
 
     return True, data
 
 def filter_messages(data, room_key, friends, username, search_q=""):
     """
-    Community room: TẤT CẢ tin nhắn public/community — không phân biệt guest/user.
+    Community room: TẤT CẢ tin nhắn public/community/guest.
     Private room: chỉ tin giữa 2 người.
     """
     if room_key == COMMUNITY_ROOM:
@@ -535,7 +538,7 @@ def filter_messages(data, room_key, friends, username, search_q=""):
         ]
     if search_q:
         q = search_q.lower()
-        msgs = [m for m in msgs if q in (m.get("text", "") + m.get("user", "")).lower()]
+        msgs = [m for m in msgs if q in (m.get("text", "") + " " + m.get("user", "")).lower()]
     return msgs
 
 # ═══════════════════════════════════════════════════════════════
@@ -596,6 +599,7 @@ if not st.session_state.logged_in:
 # ═══════════════════════════════════════════════════════════════
 with st.sidebar:
     st.markdown(f"### 💬 **{APP_NAME}**")
+    st.caption(APP_TAGLINE)
     st.caption(f"v{APP_VERSION}")
     col_lang, col_clock = st.columns([1, 1])
     with col_lang:
@@ -823,7 +827,7 @@ with st.sidebar:
                     st.info(L["info_friend_sent"])
                 else:
                     me["friend_requests_sent"].append(target)
-                    tu["friend_requests_received"].append(st.session_state.username)
+                    tu.setdefault("friend_requests_received", []).append(st.session_state.username)
                     ok, _ = save_github_file(USER_FILE, accounts_raw, acc_sha, f"req {target}")
                     if ok:
                         st.success(L["success_friend_sent"])
@@ -848,6 +852,9 @@ with st.sidebar:
                             st.rerun()
                     if c2.button("❌", key=f"d_{sender}", use_container_width=True):
                         me["friend_requests_received"].remove(sender)
+                        sd = next((x for x in accounts_raw if x["username"] == sender), None)
+                        if sd and st.session_state.username in sd.get("friend_requests_sent", []):
+                            sd["friend_requests_sent"].remove(st.session_state.username)
                         ok, _ = save_github_file(USER_FILE, accounts_raw, acc_sha, "decline")
                         if ok:
                             st.rerun()
@@ -904,14 +911,20 @@ with clear_col:
 # ═══════════════════════════════════════════════════════════════
 #  MESSAGE RENDERER
 # ═══════════════════════════════════════════════════════════════
-def render_one_message(m):
+def render_one_message(m, idx):
     is_me = m["user"] == st.session_state.username
     is_guest_msg = m["user"].startswith(GUEST_PREFIX)
     avatar = "🧑" if is_me else ("🎭" if is_guest_msg else "👤")
+    role = "user" if is_me else "assistant"
     disp = m.get("display_name", m["user"]) if is_guest_msg else m["user"]
-    # Badge guest
     badge = " <span class='badge badge-guest' style='font-size:.6rem;'>khách</span>" if is_guest_msg else ""
-    with st.chat_message(m["role"], avatar=avatar):
+
+    # Tạo khóa duy nhất ổn định cho nút Reply (tránh lỗi trùng ID khi dùng id(m))
+    msg_key = m.get("id") or hashlib.md5(
+        f"{m.get('user','')}_{m.get('time','')}_{m.get('text','')}_{idx}".encode()
+    ).hexdigest()[:12]
+
+    with st.chat_message(role, avatar=avatar):
         if m.get("reply_to"):
             rp = m["reply_to"]
             st.markdown(
@@ -935,7 +948,7 @@ def render_one_message(m):
             else:
                 st.markdown(f"📂 [{m['file_name']}]({m['file_url']})")
         if not is_me:
-            if st.button("↩ " + L["reply"], key=f"rp_{id(m)}"):
+            if st.button("↩ " + L["reply"], key=f"rp_{msg_key}_{idx}"):
                 st.session_state.reply_to = {"user": disp, "text": m.get("text", "")[:120]}
                 st.rerun()
 
@@ -965,8 +978,8 @@ def live_chat_fragment(room_key: str, search_q: str, friends: tuple, username: s
     if not msgs:
         st.info(L["no_messages"])
     else:
-        for m in msgs:
-            render_one_message(m)
+        for idx, m in enumerate(msgs):
+            render_one_message(m, idx)
 
     idle = time.time() - st.session_state.last_msg_ts
     st.markdown(
@@ -1025,6 +1038,7 @@ with attach_col:
                     if url:
                         chat_all, chat_sha = load_content(CHAT_FILE)
                         msg = {
+                            "id": uuid.uuid4().hex[:12],
                             "user": st.session_state.username,
                             "display_name": display_name,
                             "role": "user", "time": now_str(),
@@ -1056,6 +1070,7 @@ if prompt is not None and prompt != "":
     if final_text:
         chat_all, chat_sha = load_content(CHAT_FILE)
         msg = {
+            "id": uuid.uuid4().hex[:12],
             "user": st.session_state.username,
             "display_name": display_name,
             "role": "user", "time": now_str(),
@@ -1082,13 +1097,19 @@ if prompt is not None and prompt != "":
 # ═══════════════════════════════════════════════════════════════
 with st.expander("⚙️ " + L["info"], expanded=False):
     st.caption(f"{APP_NAME} · v{APP_VERSION}")
+    st.caption(APP_TAGLINE)
     st.caption(f"⚡ Poll interval: **{st.session_state.poll_interval}s** (adaptive)")
     if st.session_state.remember_token:
         st.caption("🔐 " + L["remember_me"])
     if is_community and not is_guest:
         if st.button("🗑️ " + L["clear_chat"], key="clear_btn"):
             chat_all, chat_sha = load_content(CHAT_FILE)
-            ok, _ = save_github_file(CHAT_FILE, [], chat_sha, "clear")
+            # Chỉ xóa tin nhắn phòng cộng đồng, giữ nguyên tin nhắn riêng tư (private)
+            remaining = [
+                m for m in chat_all
+                if m.get("room") not in ("public", "community", "guest")
+            ]
+            ok, _ = save_github_file(CHAT_FILE, remaining, chat_sha, "clear community")
             if ok:
                 st.session_state.chat_sha_cache.clear()
                 st.session_state.chat_data_cache.clear()
